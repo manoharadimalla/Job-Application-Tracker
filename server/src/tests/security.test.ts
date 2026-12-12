@@ -89,7 +89,7 @@ describe('SSRF Protection in autofillFromJobUrl', () => {
     let chunksRead = 0;
     let cancelled = false;
     const htmlHeader =
-      '<html><head><title>Staff Engineer at Acme</title></head><body>';
+      '<html><head><title>Staff Engineer at Acme</title></head><body><h1>Staff Engineer</h1>';
     const chunkPayload = new Uint8Array(256 * 1024).fill(65); // 256 KB per chunk
 
     const stream = new ReadableStream<Uint8Array>({

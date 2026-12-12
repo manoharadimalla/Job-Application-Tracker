@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { LoginPage } from '../pages/LoginPage';
 import { RegisterPage } from '../pages/RegisterPage';
@@ -196,9 +196,11 @@ describe('Auth Forms, Drag-and-Drop Status Move & Analytics Page', () => {
     expect(appliedCol).toHaveTextContent('Stripe');
 
     expect(latestOnDragEnd).toBeDefined();
-    latestOnDragEnd!({
-      active: { id: 'app-1' },
-      over: { id: 'INTERVIEW' },
+    await act(async () => {
+      latestOnDragEnd!({
+        active: { id: 'app-1' },
+        over: { id: 'INTERVIEW' },
+      });
     });
 
     await waitFor(() => {
