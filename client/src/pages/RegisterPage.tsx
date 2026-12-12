@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Briefcase } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { API_BASE } from '../services/api';
 
 export function RegisterPage() {
   const { register } = useAuth();
@@ -130,7 +131,7 @@ export function RegisterPage() {
         </div>
 
         <a
-          href="/api/auth/google"
+          href={`${API_BASE}/auth/google`}
           className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-medium"
         >
           Continue with Google

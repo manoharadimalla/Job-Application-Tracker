@@ -16,7 +16,7 @@ import type {
   WeeklyActivityPoint,
 } from '../types';
 
-const API_BASE = import.meta.env.VITE_API_URL || '/api';
+export const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '');
 
 let csrfTokenMemory: string | null = null;
 

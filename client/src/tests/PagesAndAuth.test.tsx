@@ -24,6 +24,7 @@ jest.mock('@dnd-kit/core', () => {
 });
 
 jest.mock('../services/api', () => ({
+  API_BASE: '/api',
   authApi: {
     me: jest.fn(async () => ({
       id: 'user-1',
