@@ -234,6 +234,7 @@ export function createInMemoryPrisma(): PrismaClient {
   ];
 
   const gmailConnections: any[] = [];
+  const refreshTokens: any[] = [];
 
   const notifications: any[] = [
     {
@@ -560,6 +561,38 @@ export function createInMemoryPrisma(): PrismaClient {
         const idx = gmailConnections.findIndex((g) => matchesWhere(g, where));
         if (idx === -1) throw new Error('GmailConnection not found');
         return gmailConnections.splice(idx, 1)[0];
+      },
+    },
+    refreshToken: {
+      findUnique: async ({ where }: any) =>
+        refreshTokens.find((t) => matchesWhere(t, where)) || null,
+      create: async ({ data }: any) => {
+        const record = {
+          id: nextId('rt'),
+          userId: data.userId,
+          tokenHash: data.tokenHash,
+          expiresAt: data.expiresAt,
+          revokedAt: data.revokedAt ?? null,
+          createdAt: new Date(),
+        };
+        refreshTokens.push(record);
+        return record;
+      },
+      update: async ({ where, data }: any) => {
+        const idx = refreshTokens.findIndex((t) => matchesWhere(t, where));
+        if (idx === -1) throw new Error('RefreshToken not found');
+        refreshTokens[idx] = { ...refreshTokens[idx], ...data };
+        return refreshTokens[idx];
+      },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (let i = 0; i < refreshTokens.length; i++) {
+          if (matchesWhere(refreshTokens[i], where)) {
+            refreshTokens[i] = { ...refreshTokens[i], ...data };
+            count++;
+          }
+        }
+        return { count };
       },
     },
     notification: {

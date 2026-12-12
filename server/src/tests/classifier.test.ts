@@ -255,4 +255,12 @@ describe('Rule-based Email Classifier (33 sample emails)', () => {
     expect(result.classification).toBe('other');
     expect(result.needsReview).toBe(true);
   });
+
+  it('never classifies application_received confirmation emails as rejection due to "unfortunately"', () => {
+    const result = classifyEmailRuleBased(
+      'Thank you for applying to Stripe',
+      'We received your application. Unfortunately, due to high volume we cannot respond to every candidate individually.'
+    );
+    expect(result.classification).toBe('application_received');
+  });
 });

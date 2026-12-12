@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { prisma } from '../config/prisma';
 import { AuthRequest } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
+import { verifyUploadedDocument } from '../utils/fileValidation';
 
 export const createDocumentBodySchema = z.object({
   name: z.string().trim().min(1).max(150).optional(),
@@ -40,16 +41,33 @@ export async function uploadDocument(
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  const file = req.file;
+  const cleanupFile = () => {
+    if (file?.path) {
+      return fs.promises.unlink(file.path).catch(() => {});
+    }
+    return Promise.resolve();
+  };
+
   try {
     const userId = req.user!.userId;
     const parsed = createDocumentBodySchema.safeParse(req.body);
     if (!parsed.success) {
+      await cleanupFile();
       return next(parsed.error);
     }
 
-    const file = req.file;
     if (!file && !parsed.data.fileUrl) {
       return next(new AppError(400, 'Please upload a PDF/DOCX file or provide a file URL'));
+    }
+
+    if (file) {
+      const ext = path.extname(file.filename).toLowerCase();
+      const validContent = await verifyUploadedDocument(file.path, ext);
+      if (!validContent) {
+        await cleanupFile();
+        return next(new AppError(400, 'File content does not match an allowed document format'));
+      }
     }
 
     const fileUrl = file ? `/uploads/${file.filename}` : parsed.data.fileUrl!;
@@ -66,6 +84,37 @@ export async function uploadDocument(
     });
 
     res.status(201).json({ document });
+  } catch (err) {
+    await cleanupFile();
+    next(err);
+  }
+}
+
+export async function downloadDocument(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const doc = await prisma.document.findFirst({
+      where: { id: String(req.params.id), userId: req.user!.userId },
+    });
+    if (!doc || !doc.fileUrl.startsWith('/uploads/')) {
+      return next(new AppError(404, 'Not found'));
+    }
+
+    const uploadsRoot = path.resolve(process.cwd(), 'uploads');
+    const filePath = path.resolve(process.cwd(), doc.fileUrl.replace(/^\/+/, ''));
+    if (!filePath.startsWith(uploadsRoot + path.sep)) {
+      return next(new AppError(400, 'Invalid path'));
+    }
+
+    if (!fs.existsSync(filePath)) {
+      return next(new AppError(404, 'File not found'));
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.download(filePath, doc.name);
   } catch (err) {
     next(err);
   }

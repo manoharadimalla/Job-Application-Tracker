@@ -52,7 +52,7 @@ const CLASSIFICATION_RULES: Record<Exclude<EmailClassification, 'other'>, Keywor
   ],
   rejection: [
     { phrase: 'regret to inform', weight: 3.0 },
-    { phrase: 'unfortunately', weight: 2.0 },
+    { phrase: 'unfortunately', weight: 1.4 },
     { phrase: 'not moving forward', weight: 2.8 },
     { phrase: 'other candidates', weight: 2.5 },
     { phrase: 'decided not to proceed', weight: 3.0 },
@@ -65,8 +65,11 @@ const CLASSIFICATION_RULES: Record<Exclude<EmailClassification, 'other'>, Keywor
   application_received: [
     { phrase: 'thank you for applying', weight: 2.6 },
     { phrase: 'thanks for applying', weight: 2.6 },
+    { phrase: 'thank you for your interest', weight: 2.2 },
     { phrase: 'we received your application', weight: 2.8 },
+    { phrase: 'we have received your application', weight: 2.8 },
     { phrase: 'application received', weight: 2.6 },
+    { phrase: 'application confirmation', weight: 2.6 },
     { phrase: 'received your resume', weight: 2.2 },
     { phrase: 'successfully submitted', weight: 2.0 },
     { phrase: 'reviewing your application', weight: 2.0 },
@@ -82,10 +85,11 @@ export function classifyEmailRuleBased(subject: string, snippet: string): Classi
   const normSubject = subject.toLowerCase();
   const normSnippet = snippet.toLowerCase();
 
-  let bestClass: EmailClassification = 'other';
-  let bestScore = 0;
-  let secondBestScore = 0;
-  let bestMatches: string[] = [];
+  const categoryResults: Array<{
+    category: Exclude<EmailClassification, 'other'>;
+    score: number;
+    matches: string[];
+  }> = [];
 
   for (const [category, rules] of Object.entries(CLASSIFICATION_RULES) as Array<
     [Exclude<EmailClassification, 'other'>, KeywordRule[]]
@@ -108,13 +112,36 @@ export function classifyEmailRuleBased(subject: string, snippet: string): Classi
       }
     }
 
-    if (score > bestScore) {
+    categoryResults.push({ category, score, matches });
+  }
+
+  // Prevent confirmation emails from triggering a rejection solely via "unfortunately"
+  const appReceived = categoryResults.find((r) => r.category === 'application_received');
+  const rejection = categoryResults.find((r) => r.category === 'rejection');
+  if (
+    appReceived &&
+    appReceived.score > 0 &&
+    rejection &&
+    rejection.matches.length === 1 &&
+    rejection.matches[0] === 'unfortunately'
+  ) {
+    rejection.score = 0;
+    rejection.matches = [];
+  }
+
+  let bestClass: EmailClassification = 'other';
+  let bestScore = 0;
+  let secondBestScore = 0;
+  let bestMatches: string[] = [];
+
+  for (const entry of categoryResults) {
+    if (entry.score > bestScore) {
       secondBestScore = bestScore;
-      bestScore = score;
-      bestClass = category;
-      bestMatches = matches;
-    } else if (score > secondBestScore) {
-      secondBestScore = score;
+      bestScore = entry.score;
+      bestClass = entry.category;
+      bestMatches = entry.matches;
+    } else if (entry.score > secondBestScore) {
+      secondBestScore = entry.score;
     }
   }
 

@@ -1,4 +1,3 @@
-import path from 'path';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -9,6 +8,7 @@ import { env } from './config/env';
 import { logger } from './config/logger';
 import { configurePassport } from './config/passport';
 import { apiRateLimiter } from './middleware/rateLimit';
+import { requireCsrf } from './middleware/csrf';
 import { errorHandler } from './middleware/errorHandler';
 import { requireAuth } from './middleware/auth';
 import { validate } from './middleware/validate';
@@ -51,8 +51,6 @@ export function createApp() {
   configurePassport();
   app.use(passport.initialize());
 
-  app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
-
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
@@ -62,6 +60,7 @@ export function createApp() {
   });
 
   app.use('/api', apiRateLimiter);
+  app.use('/api', requireCsrf);
 
   app.use('/api/auth', authRoutes);
   app.get('/api/me', requireAuth, getMe);

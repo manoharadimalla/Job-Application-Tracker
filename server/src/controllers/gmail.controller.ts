@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
@@ -12,6 +13,18 @@ import {
   syncGmailForUser,
 } from '../services/gmail.service';
 import { classificationToStatus } from '../utils/statusMachine';
+
+const OAUTH_NONCE_COOKIE = 'gmail_oauth_nonce';
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const usedOAuthNonces = new Map<string, number>();
+
+function pruneUsedNonces(now: number): void {
+  for (const [nonce, expiresAt] of usedOAuthNonces.entries()) {
+    if (expiresAt <= now) {
+      usedOAuthNonces.delete(nonce);
+    }
+  }
+}
 
 export const reviewEmailEventSchema = z.object({
   classification: z.enum([
@@ -31,11 +44,20 @@ export async function connectGmail(
   next: NextFunction
 ): Promise<void> {
   try {
+    const nonce = crypto.randomUUID();
     const stateToken = jwt.sign(
-      { userId: req.user!.userId, purpose: 'gmail_oauth' },
-      env.JWT_ACCESS_SECRET,
+      { userId: req.user!.userId, purpose: 'gmail_oauth', nonce },
+      env.OAUTH_STATE_SECRET,
       { expiresIn: '10m' }
     );
+    const isProd = env.NODE_ENV === 'production';
+    res.cookie(OAUTH_NONCE_COOKIE, nonce, {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: 'lax',
+      maxAge: OAUTH_STATE_TTL_MS,
+      path: '/api/gmail/callback',
+    });
     const url = getGmailConsentUrl(stateToken);
     res.json({ url });
   } catch (err) {
@@ -60,21 +82,41 @@ export async function gmailCallback(
       return;
     }
 
-    let decoded: { userId: string; purpose: string };
+    let decoded: { userId: string; purpose: string; nonce?: string };
     try {
-      decoded = jwt.verify(state, env.JWT_ACCESS_SECRET) as {
+      decoded = jwt.verify(state, env.OAUTH_STATE_SECRET) as {
         userId: string;
         purpose: string;
+        nonce?: string;
       };
     } catch {
       res.redirect(`${env.CLIENT_URL}/settings?gmail=invalid_state`);
       return;
     }
 
-    if (decoded.purpose !== 'gmail_oauth') {
+    const cookieNonce = req.cookies?.[OAUTH_NONCE_COOKIE] as string | undefined;
+    const now = Date.now();
+    pruneUsedNonces(now);
+
+    res.clearCookie(OAUTH_NONCE_COOKIE, {
+      httpOnly: true,
+      secure: env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      path: '/api/gmail/callback',
+    });
+
+    if (
+      decoded.purpose !== 'gmail_oauth' ||
+      !decoded.nonce ||
+      !cookieNonce ||
+      decoded.nonce !== cookieNonce ||
+      usedOAuthNonces.has(decoded.nonce)
+    ) {
       res.redirect(`${env.CLIENT_URL}/settings?gmail=invalid_state`);
       return;
     }
+
+    usedOAuthNonces.set(decoded.nonce, now + OAUTH_STATE_TTL_MS);
 
     await connectGmailWithCode(decoded.userId, code);
     res.redirect(`${env.CLIENT_URL}/settings?gmail=connected`);

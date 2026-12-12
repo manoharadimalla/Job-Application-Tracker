@@ -201,7 +201,7 @@ export function DocumentsPage() {
 
                 <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">
                   <a
-                    href={doc.fileUrl}
+                    href={documentsApi.fileUrl(doc)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"

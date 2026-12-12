@@ -6,10 +6,13 @@ import { AppError } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import {
   clearAuthCookies,
+  hashToken,
+  parseDurationMs,
   REFRESH_COOKIE_NAME,
   setAuthCookies,
   verifyRefreshToken,
 } from '../utils/jwt';
+import { CSRF_COOKIE_NAME, generateCsrfToken, setCsrfCookie } from '../middleware/csrf';
 import { env } from '../config/env';
 
 export const registerSchema = z.object({
@@ -49,6 +52,27 @@ function sanitizeUser(user: {
   };
 }
 
+async function createSessionAndSetCookies(
+  res: Response,
+  user: { id: string; email: string }
+): Promise<string> {
+  const { refreshToken, csrfToken } = setAuthCookies(res, {
+    userId: user.id,
+    email: user.email,
+  });
+  const expiresAt = new Date(Date.now() + parseDurationMs(env.JWT_REFRESH_EXPIRES_IN));
+
+  await prisma.refreshToken.create({
+    data: {
+      userId: user.id,
+      tokenHash: hashToken(refreshToken),
+      expiresAt,
+    },
+  });
+
+  return csrfToken;
+}
+
 export async function register(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { name, email, password } = req.body as z.infer<typeof registerSchema>;
@@ -66,8 +90,8 @@ export async function register(req: Request, res: Response, next: NextFunction):
       },
     });
 
-    setAuthCookies(res, { userId: user.id, email: user.email });
-    res.status(201).json({ user: sanitizeUser(user) });
+    const csrfToken = await createSessionAndSetCookies(res, user);
+    res.status(201).json({ user: sanitizeUser(user), csrfToken });
   } catch (err) {
     next(err);
   }
@@ -86,8 +110,8 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
       return next(new AppError(401, 'Invalid email or password'));
     }
 
-    setAuthCookies(res, { userId: user.id, email: user.email });
-    res.json({ user: sanitizeUser(user) });
+    const csrfToken = await createSessionAndSetCookies(res, user);
+    res.json({ user: sanitizeUser(user), csrfToken });
   } catch (err) {
     next(err);
   }
@@ -107,21 +131,60 @@ export async function refresh(req: Request, res: Response, next: NextFunction): 
       return next(new AppError(401, 'Invalid or expired refresh token'));
     }
 
+    const tokenHash = hashToken(token);
+    const stored = await prisma.refreshToken.findUnique({ where: { tokenHash } });
+    if (!stored) {
+      clearAuthCookies(res);
+      return next(new AppError(401, 'Refresh token revoked or unrecognized'));
+    }
+
+    if (stored.revokedAt !== null) {
+      // Reuse detection: revoke all active refresh tokens for this user
+      await prisma.refreshToken.updateMany({
+        where: { userId: stored.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      clearAuthCookies(res);
+      return next(new AppError(401, 'Refresh token reuse detected'));
+    }
+
+    if (stored.expiresAt <= new Date()) {
+      clearAuthCookies(res);
+      return next(new AppError(401, 'Refresh token expired'));
+    }
+
     const user = await prisma.user.findUnique({ where: { id: payload.userId } });
     if (!user) {
       return next(new AppError(401, 'User no longer exists'));
     }
 
-    setAuthCookies(res, { userId: user.id, email: user.email });
-    res.json({ user: sanitizeUser(user) });
+    // Rotate: revoke old token and issue a fresh pair
+    await prisma.refreshToken.update({
+      where: { id: stored.id },
+      data: { revokedAt: new Date() },
+    });
+
+    const csrfToken = await createSessionAndSetCookies(res, user);
+    res.json({ user: sanitizeUser(user), csrfToken });
   } catch (err) {
     next(err);
   }
 }
 
-export async function logout(_req: Request, res: Response): Promise<void> {
-  clearAuthCookies(res);
-  res.json({ message: 'Logged out successfully' });
+export async function logout(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const token = req.cookies?.[REFRESH_COOKIE_NAME] as string | undefined;
+    if (token) {
+      await prisma.refreshToken.updateMany({
+        where: { tokenHash: hashToken(token), revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    }
+    clearAuthCookies(res);
+    res.json({ message: 'Logged out successfully' });
+  } catch (err) {
+    next(err);
+  }
 }
 
 export async function getMe(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
@@ -138,12 +201,19 @@ export async function getMe(req: AuthRequest, res: Response, next: NextFunction)
       return next(new AppError(404, 'User not found'));
     }
 
+    let csrfToken = req.cookies?.[CSRF_COOKIE_NAME] as string | undefined;
+    if (!csrfToken) {
+      csrfToken = generateCsrfToken();
+      setCsrfCookie(res, csrfToken);
+    }
+
     res.json({
       user: {
         ...sanitizeUser(user),
         gmailConnected: user.gmailConnection?.status === 'active',
         gmailLastSyncedAt: user.gmailConnection?.lastSyncedAt ?? null,
       },
+      csrfToken,
     });
   } catch (err) {
     next(err);
@@ -175,7 +245,10 @@ export async function googleAuthCallback(
       return;
     }
 
-    setAuthCookies(res, { userId: googleUser.userId, email: googleUser.email });
+    await createSessionAndSetCookies(res, {
+      id: googleUser.userId,
+      email: googleUser.email,
+    });
     res.redirect(`${env.CLIENT_URL}/dashboard`);
   } catch (err) {
     next(err);

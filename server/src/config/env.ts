@@ -17,6 +17,7 @@ const envSchema = z.object({
   JWT_REFRESH_SECRET: z.string().min(16).default('dev-refresh-secret-key-min-32-chars!'),
   JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
+  OAUTH_STATE_SECRET: z.string().min(16).default('dev-oauth-state-secret-min-32-chars!'),
   TOKEN_ENCRYPTION_KEY: z
     .string()
     .default('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'),
@@ -33,3 +34,21 @@ const envSchema = z.object({
 });
 
 export const env = envSchema.parse(process.env);
+
+const PLACEHOLDER_ENCRYPTION_KEY =
+  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+if (env.NODE_ENV === 'production') {
+  const secrets = [env.JWT_ACCESS_SECRET, env.JWT_REFRESH_SECRET, env.OAUTH_STATE_SECRET];
+  const insecure = [
+    secrets.some((s) => s.startsWith('dev-') || s.startsWith('CHANGE_ME')),
+    env.TOKEN_ENCRYPTION_KEY === PLACEHOLDER_ENCRYPTION_KEY ||
+      env.TOKEN_ENCRYPTION_KEY.startsWith('CHANGE_ME'),
+    env.JWT_ACCESS_SECRET === env.JWT_REFRESH_SECRET,
+    env.OAUTH_STATE_SECRET === env.JWT_ACCESS_SECRET,
+    env.OAUTH_STATE_SECRET === env.JWT_REFRESH_SECRET,
+  ];
+  if (insecure.some(Boolean)) {
+    throw new Error('Refusing to start: insecure or default secrets in production');
+  }
+}

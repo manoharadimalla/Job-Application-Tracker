@@ -1,10 +1,14 @@
 # JobTracker — Full-Stack Job Application Tracker
 
+![CI](https://img.shields.io/github/actions/workflow/status/manoharadimalla/Job-Application-Tracker/ci.yml?label=CI)
+![Coverage](https://img.shields.io/badge/coverage-jest--coverage-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
 A full-stack web application that helps job and internship seekers track applications on a drag-and-drop Kanban board, get scheduled email reminders, analyze resume conversion rates, and automatically update application statuses by reading recruiter emails through the Gmail API.
 
 ## Features
 
-- **Authentication & Security**: Email + password registration/login (`bcryptjs`, JWT access & refresh tokens in `httpOnly`, `SameSite` cookies) plus Google OAuth 2.0 via Passport.js, Helmet, strict CORS, Zod validation, and auth rate limiting.
+- **Authentication & Security**: Email + password registration/login (`bcryptjs`, JWT access tokens + rotating, revocable refresh tokens with reuse detection in `httpOnly` cookies), double-submit CSRF + `Origin` protection, Google OAuth 2.0 via Passport.js, Helmet, strict CORS, Zod validation, and auth rate limiting.
 - **Kanban Board & List View**: Drag-and-drop cards across 6 stages (`Wishlist`, `Applied`, `Online Assessment`, `Interview`, `Offer`, `Rejected`) with optimistic UI updates, rollback on error, search/filter/sort, tags, and keyboard shortcut `N` to quick-add.
 - **Job URL Autofill**: Paste a job posting URL (Greenhouse, Lever, LinkedIn, Ashby, Workday, or generic pages) to autofill company, role title, location, and source.
 - **Status History & Activity Feed**: Every manual drag or Gmail-triggered transition writes an immutable `status_history` row with timestamp and source.
@@ -64,8 +68,11 @@ BullMQ Worker Process (server/src/worker.ts)
 ### 2. Environment Configuration
 ```bash
 cp .env.example .env
-# Edit .env with your PostgreSQL, Redis, JWT secrets, and optional Google OAuth / SMTP credentials
+# Generate cryptographically random secrets for JWT_ACCESS_SECRET, JWT_REFRESH_SECRET,
+# OAUTH_STATE_SECRET, and TOKEN_ENCRYPTION_KEY:
+openssl rand -hex 32 # use for each secret and for TOKEN_ENCRYPTION_KEY
 ```
+> **Note**: In `NODE_ENV=production`, the server refuses to start if default/placeholder secrets are present or if secrets are reused across purposes.
 
 ### 3. Start PostgreSQL & Redis (Docker Compose)
 ```bash
@@ -95,23 +102,34 @@ npm run dev:client   # Vite React UI on http://localhost:5173
 - **Auth**: `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/google`, `GET /api/auth/google/callback`, `GET /api/me`, `PATCH /api/me`
 - **Applications**: `GET /api/applications`, `POST /api/applications`, `GET /api/applications/:id`, `PATCH /api/applications/:id`, `PATCH /api/applications/:id/status`, `DELETE /api/applications/:id`, `POST /api/applications/autofill`
 - **Reminders**: `GET /api/reminders`, `POST /api/applications/:id/reminders`, `PATCH /api/reminders/:id`, `DELETE /api/reminders/:id`
-- **Documents**: `GET /api/documents`, `POST /api/documents`, `DELETE /api/documents/:id`
+- **Documents**: `GET /api/documents`, `GET /api/documents/:id/file`, `POST /api/documents`, `DELETE /api/documents/:id`
 - **Gmail**: `GET /api/gmail/connect`, `GET /api/gmail/callback`, `GET /api/gmail/status`, `POST /api/gmail/sync`, `DELETE /api/gmail/disconnect`, `GET /api/gmail/events`, `PATCH /api/gmail/events/:id/review`
 - **Analytics**: `GET /api/analytics/summary`, `GET /api/analytics/funnel`, `GET /api/analytics/weekly`, `GET /api/analytics/resume-performance`
 - **Notifications & Health**: `GET /api/notifications`, `PATCH /api/notifications/:id/read`, `GET /api/activity`, `GET /api/health`
 
-## Testing
+## Testing & Coverage
 
 ```bash
-# Run all server unit & Supertest integration tests (including 33 sample emails for classifier)
+# Run all server unit & Supertest integration tests (including 33+ sample emails for classifier)
 npm --prefix server test
+npm --prefix server run test:coverage
 
 # Run React Testing Library component & form tests
 npm --prefix client test
+npm --prefix client run test:coverage
 ```
 
-## Roadmap & Known Limitations
+## Security Decisions & Known Limitations
+
+See [SECURITY.md](./SECURITY.md) and [docs/architecture.md](./docs/architecture.md) for full details.
+
+- **SSRF Protection (Autofill)**: Outbound job-URL fetches resolve DNS (`dns.lookup(..., { all: true })`), block private/loopback/link-local/metadata IPv4 & IPv6 ranges, follow redirects manually (re-validating every hop up to 3 hops), and cap response bodies at 1 MB. *Residual risk*: a zero-TTL authoritative DNS server could still attempt a DNS-rebinding TOCTOU attack between validation and socket connect.
+- **File Storage**: Uploaded resumes are verified by magic bytes, stored under random UUID filenames, and served via authenticated `GET /api/documents/:id/file` (never via static `/uploads`). For production deployments on hosts with ephemeral filesystems (e.g. Render), configure private Cloudinary or S3 signed URLs so uploads persist across redeploys.
+- **Gmail OAuth App Verification**: Keep the Google Cloud OAuth consent screen in **Testing** mode and register test user emails (including the demo account) unless completing Google verification.
+- **Free-Tier Cold Starts**: When deployed on free-tier hosting, the backend service may spin down when idle; the first request can take around 30 seconds while the server wakes up.
+
+## Roadmap
 
 - Browser extension for one-click job saving
 - PWA offline caching
-- Live deployment requires managed PostgreSQL (e.g., Neon/Railway), managed Redis (e.g., Upstash), and Google Cloud OAuth credentials in `.env`
+- S3 / Cloudinary signed-URL driver for production file persistence

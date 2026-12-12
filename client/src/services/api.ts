@@ -18,9 +18,31 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api';
 
+let csrfTokenMemory: string | null = null;
+
+function readCookie(name: string): string | null {
+  if (typeof document === 'undefined') return null;
+  const match = document.cookie
+    .split('; ')
+    .find((row) => row.startsWith(`${name}=`));
+  return match ? decodeURIComponent(match.split('=').slice(1).join('=')) : null;
+}
+
 export const api = axios.create({
   baseURL: API_BASE,
   withCredentials: true,
+});
+
+api.interceptors.request.use((config) => {
+  const method = (config.method || 'get').toLowerCase();
+  if (['post', 'put', 'patch', 'delete'].includes(method)) {
+    const token = readCookie('csrf_token') || csrfTokenMemory;
+    if (token) {
+      config.headers = config.headers || {};
+      config.headers['X-CSRF-Token'] = token;
+    }
+  }
+  return config;
 });
 
 let isRefreshing = false;
@@ -58,7 +80,10 @@ api.interceptors.response.use(
       isRefreshing = true;
 
       try {
-        await api.post('/auth/refresh');
+        const refreshRes = await api.post<{ csrfToken?: string }>('/auth/refresh');
+        if (refreshRes.data?.csrfToken) {
+          csrfTokenMemory = refreshRes.data.csrfToken;
+        }
         processQueue(null);
         return api(original);
       } catch (refreshErr) {
@@ -74,18 +99,22 @@ api.interceptors.response.use(
 
 export const authApi = {
   register: async (data: { name: string; email: string; password: string }) => {
-    const res = await api.post<{ user: User }>('/auth/register', data);
+    const res = await api.post<{ user: User; csrfToken?: string }>('/auth/register', data);
+    if (res.data.csrfToken) csrfTokenMemory = res.data.csrfToken;
     return res.data.user;
   },
   login: async (data: { email: string; password: string }) => {
-    const res = await api.post<{ user: User }>('/auth/login', data);
+    const res = await api.post<{ user: User; csrfToken?: string }>('/auth/login', data);
+    if (res.data.csrfToken) csrfTokenMemory = res.data.csrfToken;
     return res.data.user;
   },
   logout: async () => {
     await api.post('/auth/logout');
+    csrfTokenMemory = null;
   },
   me: async () => {
-    const res = await api.get<{ user: User }>('/me');
+    const res = await api.get<{ user: User; csrfToken?: string }>('/me');
+    if (res.data.csrfToken) csrfTokenMemory = res.data.csrfToken;
     return res.data.user;
   },
   updateMe: async (data: {
@@ -194,6 +223,8 @@ export const documentsApi = {
   remove: async (id: string) => {
     await api.delete(`/documents/${id}`);
   },
+  fileUrl: (doc: Pick<DocumentItem, 'id' | 'fileUrl'>) =>
+    doc.fileUrl.startsWith('/uploads/') ? `${API_BASE}/documents/${doc.id}/file` : doc.fileUrl,
 };
 
 export const gmailApi = {

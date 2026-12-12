@@ -12,7 +12,7 @@ import {
   computeWeeklyActivity,
 } from '../services/analytics.service';
 import { decryptToken, encryptToken } from '../utils/crypto';
-import { matchEmailToApplication } from '../services/emailMatch.service';
+import { matchEmailToApplication, matchEmailWithSignal } from '../services/emailMatch.service';
 import { parseJobHtml } from '../services/autofill.service';
 
 describe('Status Transition State Machine', () => {
@@ -165,6 +165,52 @@ describe('AES-256-GCM Token Encryption & Email Matching & Autofill Parsing', () 
       'Read our weekly digest.'
     );
     expect(unrelated).toBeNull();
+  });
+
+  it('uses word boundaries for look-alike names ("Meta" vs "metadata", "Stripe" vs "stripes")', () => {
+    const apps = [
+      {
+        id: 'app-meta',
+        company: 'Meta',
+        jobUrl: 'https://metacareers.com/jobs/1',
+        status: 'APPLIED' as const,
+        updatedAt: new Date(),
+      },
+      {
+        id: 'app-stripe',
+        company: 'Stripe',
+        jobUrl: 'https://stripe.com/jobs/1',
+        status: 'APPLIED' as const,
+        updatedAt: new Date(),
+      },
+    ];
+
+    expect(
+      matchEmailToApplication(
+        apps,
+        'digest@blog.io',
+        'How metadata indexing works',
+        'Learn about database metadata and zebra stripes.'
+      )
+    ).toBeNull();
+
+    const snippetOnly = matchEmailWithSignal(
+      apps,
+      'noreply@greenhouse.io',
+      'Application status update',
+      'Thank you for applying to Meta for the engineering role.'
+    );
+    expect(snippetOnly?.application.id).toBe('app-meta');
+    expect(snippetOnly?.strongSignal).toBe(false);
+
+    const subjectMatch = matchEmailWithSignal(
+      apps,
+      'noreply@greenhouse.io',
+      'Interview with Meta',
+      'Please share your availability.'
+    );
+    expect(subjectMatch?.application.id).toBe('app-meta');
+    expect(subjectMatch?.strongSignal).toBe(true);
   });
 
   it('parses job posting HTML for title, company, and source', () => {

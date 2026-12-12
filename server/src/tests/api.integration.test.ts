@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import request from 'supertest';
 
 // In-memory store backing a mocked Prisma client for self-contained Supertest integration tests
@@ -10,6 +12,25 @@ interface MemUser {
   avatarUrl: string | null;
   emailNotifications: boolean;
   weeklySummary: boolean;
+  createdAt: Date;
+}
+
+interface MemRefreshToken {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: Date;
+  revokedAt: Date | null;
+  createdAt: Date;
+}
+
+interface MemDocument {
+  id: string;
+  userId: string;
+  name: string;
+  type: string;
+  fileUrl: string;
+  versionLabel: string | null;
   createdAt: Date;
 }
 
@@ -67,6 +88,8 @@ interface MemNotification {
 
 const store = {
   users: [] as MemUser[],
+  refreshTokens: [] as MemRefreshToken[],
+  documents: [] as MemDocument[],
   applications: [] as MemApplication[],
   statusHistory: [] as MemStatusHistory[],
   emailEvents: [] as MemEmailEvent[],
@@ -75,6 +98,16 @@ const store = {
 };
 
 const nextId = (prefix: string) => `${prefix}-${store.seq++}`;
+
+function extractCsrfCookie(res: request.Response): string {
+  const cookies = res.headers['set-cookie'];
+  const list = Array.isArray(cookies) ? cookies : cookies ? [cookies] : [];
+  for (const raw of list) {
+    const match = raw.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+    if (match) return decodeURIComponent(match[1]);
+  }
+  return '';
+}
 
 const mockPrisma: any = {
   user: {
@@ -105,11 +138,48 @@ const mockPrisma: any = {
       return store.users[idx];
     }),
   },
+  refreshToken: {
+    findUnique: jest.fn(async ({ where }: any) => {
+      return store.refreshTokens.find((t) => t.tokenHash === where.tokenHash) || null;
+    }),
+    create: jest.fn(async ({ data }: any) => {
+      const rt: MemRefreshToken = {
+        id: nextId('rt'),
+        userId: data.userId,
+        tokenHash: data.tokenHash,
+        expiresAt: data.expiresAt,
+        revokedAt: data.revokedAt ?? null,
+        createdAt: new Date(),
+      };
+      store.refreshTokens.push(rt);
+      return rt;
+    }),
+    update: jest.fn(async ({ where, data }: any) => {
+      const idx = store.refreshTokens.findIndex((t) => t.id === where.id);
+      if (idx === -1) throw new Error('Not found');
+      store.refreshTokens[idx] = { ...store.refreshTokens[idx], ...data };
+      return store.refreshTokens[idx];
+    }),
+    updateMany: jest.fn(async ({ where, data }: any) => {
+      let count = 0;
+      for (let i = 0; i < store.refreshTokens.length; i++) {
+        const t = store.refreshTokens[i];
+        const matchUser = !where.userId || t.userId === where.userId;
+        const matchHash = !where.tokenHash || t.tokenHash === where.tokenHash;
+        const matchRevoked = where.revokedAt === undefined || t.revokedAt === where.revokedAt;
+        if (matchUser && matchHash && matchRevoked) {
+          store.refreshTokens[i] = { ...t, ...data };
+          count++;
+        }
+      }
+      return { count };
+    }),
+  },
   application: {
     findMany: jest.fn(async ({ where }: any) => {
       return store.applications
-        .filter((a) => (!where?.userId || a.userId === where.userId))
-        .filter((a) => (!where?.status || a.status === where.status))
+        .filter((a) => !where?.userId || a.userId === where.userId)
+        .filter((a) => !where?.status || a.status === where.status)
         .map((a) => ({
           ...a,
           resumeVersion: null,
@@ -232,7 +302,36 @@ const mockPrisma: any = {
     }),
   },
   document: {
-    findMany: jest.fn(async () => []),
+    findMany: jest.fn(async ({ where }: any) =>
+      store.documents
+        .filter((d) => !where?.userId || d.userId === where.userId)
+        .map((d) => ({ ...d, _count: { resumeApplications: 0, attachments: 0 } }))
+    ),
+    findFirst: jest.fn(async ({ where }: any) => {
+      return (
+        store.documents.find(
+          (d) => d.id === where.id && (!where.userId || d.userId === where.userId)
+        ) || null
+      );
+    }),
+    create: jest.fn(async ({ data }: any) => {
+      const doc: MemDocument = {
+        id: nextId('doc'),
+        userId: data.userId,
+        name: data.name,
+        type: data.type,
+        fileUrl: data.fileUrl,
+        versionLabel: data.versionLabel ?? null,
+        createdAt: new Date(),
+      };
+      store.documents.push(doc);
+      return doc;
+    }),
+    delete: jest.fn(async ({ where }: any) => {
+      const idx = store.documents.findIndex((d) => d.id === where.id);
+      if (idx === -1) throw new Error('Not found');
+      return store.documents.splice(idx, 1)[0];
+    }),
   },
   gmailConnection: {
     findUnique: jest.fn(async () => null),
@@ -252,9 +351,11 @@ import { processIncomingEmailsForUser } from '../services/gmail.service';
 
 const app = createApp();
 
-describe('API Integration & Authorization Isolation', () => {
+describe('API Integration, Security & Authorization Isolation', () => {
   beforeEach(() => {
     store.users.length = 0;
+    store.refreshTokens.length = 0;
+    store.documents.length = 0;
     store.applications.length = 0;
     store.statusHistory.length = 0;
     store.emailEvents.length = 0;
@@ -271,7 +372,6 @@ describe('API Integration & Authorization Isolation', () => {
     const agentA = request.agent(app);
     const agentB = request.agent(app);
 
-    // Register User A
     const regA = await agentA.post('/api/auth/register').send({
       name: 'Alice',
       email: 'alice@example.com',
@@ -280,29 +380,33 @@ describe('API Integration & Authorization Isolation', () => {
     expect(regA.status).toBe(201);
     expect(regA.body.user.email).toBe('alice@example.com');
     expect(regA.headers['set-cookie']).toBeDefined();
+    const csrfA = extractCsrfCookie(regA);
+    expect(csrfA).toBeTruthy();
 
-    // Register User B
     const regB = await agentB.post('/api/auth/register').send({
       name: 'Bob',
       email: 'bob@example.com',
       password: 'Password123!',
     });
     expect(regB.status).toBe(201);
+    const csrfB = extractCsrfCookie(regB);
 
-    // User A creates an application
-    const createRes = await agentA.post('/api/applications').send({
-      company: 'Stripe',
-      roleTitle: 'Backend Intern',
-      status: 'APPLIED',
-      tags: ['fintech', 'node'],
-    });
+    const createRes = await agentA
+      .post('/api/applications')
+      .set('X-CSRF-Token', csrfA)
+      .send({
+        company: 'Stripe',
+        roleTitle: 'Backend Intern',
+        status: 'APPLIED',
+        tags: ['fintech', 'node'],
+      });
     expect(createRes.status).toBe(201);
     const appId = createRes.body.application.id;
     expect(createRes.body.application.status).toBe('APPLIED');
 
-    // User A moves status via drag-and-drop endpoint
     const moveRes = await agentA
       .patch(`/api/applications/${appId}/status`)
+      .set('X-CSRF-Token', csrfA)
       .send({ status: 'INTERVIEW' });
     expect(moveRes.status).toBe(200);
     expect(moveRes.body.application.status).toBe('INTERVIEW');
@@ -314,16 +418,152 @@ describe('API Integration & Authorization Isolation', () => {
 
     const bPatch = await agentB
       .patch(`/api/applications/${appId}/status`)
+      .set('X-CSRF-Token', csrfB)
       .send({ status: 'REJECTED' });
     expect(bPatch.status).toBe(404);
 
-    const bDelete = await agentB.delete(`/api/applications/${appId}`);
+    const bDelete = await agentB
+      .delete(`/api/applications/${appId}`)
+      .set('X-CSRF-Token', csrfB);
     expect(bDelete.status).toBe(404);
 
-    // User A still sees their application
     const aRead = await agentA.get(`/api/applications/${appId}`);
     expect(aRead.status).toBe(200);
     expect(aRead.body.application.company).toBe('Stripe');
+  });
+
+  it('rejects state-changing requests missing or mismatching CSRF token or Origin', async () => {
+    const agent = request.agent(app);
+    const reg = await agent.post('/api/auth/register').send({
+      name: 'Dana',
+      email: 'dana@example.com',
+      password: 'Password123!',
+    });
+    const csrf = extractCsrfCookie(reg);
+
+    // Missing X-CSRF-Token header
+    const missingCsrf = await agent.post('/api/applications').send({
+      company: 'Acme',
+      roleTitle: 'Engineer',
+    });
+    expect(missingCsrf.status).toBe(403);
+
+    // Mismatched X-CSRF-Token header
+    const wrongCsrf = await agent
+      .post('/api/applications')
+      .set('X-CSRF-Token', 'wrong-token')
+      .send({ company: 'Acme', roleTitle: 'Engineer' });
+    expect(wrongCsrf.status).toBe(403);
+
+    // Mismatched Origin header
+    const wrongOrigin = await agent
+      .post('/api/applications')
+      .set('Origin', 'https://evil.example.com')
+      .set('X-CSRF-Token', csrf)
+      .send({ company: 'Acme', roleTitle: 'Engineer' });
+    expect(wrongOrigin.status).toBe(403);
+  });
+
+  it('rotates refresh tokens and revokes all user tokens on reuse detection', async () => {
+    const agent = request.agent(app);
+    const reg = await agent.post('/api/auth/register').send({
+      name: 'Eve',
+      email: 'eve@example.com',
+      password: 'Password123!',
+    });
+    const initialCookies = reg.headers['set-cookie'] as unknown as string[];
+    const initialRefreshCookie = initialCookies.find((c) => c.startsWith('refresh_token='))!;
+    const csrf1 = extractCsrfCookie(reg);
+
+    // First refresh rotates token
+    const refresh1 = await agent
+      .post('/api/auth/refresh')
+      .set('X-CSRF-Token', csrf1);
+    expect(refresh1.status).toBe(200);
+    const csrf2 = extractCsrfCookie(refresh1);
+    const rotatedCookies = refresh1.headers['set-cookie'] as unknown as string[];
+    const rotatedRefreshCookie = rotatedCookies.find((c) => c.startsWith('refresh_token='))!;
+    expect(rotatedRefreshCookie).not.toBe(initialRefreshCookie);
+
+    // Presenting the OLD (already rotated/revoked) refresh token triggers reuse detection
+    const reuseAttempt = await request(app)
+      .post('/api/auth/refresh')
+      .set('Cookie', [initialRefreshCookie, `csrf_token=${csrf2}`])
+      .set('X-CSRF-Token', csrf2);
+    expect(reuseAttempt.status).toBe(401);
+
+    // Because reuse was detected, even the newer rotated token must now be revoked!
+    const afterReuse = await request(app)
+      .post('/api/auth/refresh')
+      .set('Cookie', [rotatedRefreshCookie, `csrf_token=${csrf2}`])
+      .set('X-CSRF-Token', csrf2);
+    expect(afterReuse.status).toBe(401);
+  });
+
+  it('validates uploaded file magic bytes and enforces authenticated document downloads', async () => {
+    const agentA = request.agent(app);
+    const agentB = request.agent(app);
+
+    const regA = await agentA.post('/api/auth/register').send({
+      name: 'Frank',
+      email: 'frank@example.com',
+      password: 'Password123!',
+    });
+    const csrfA = extractCsrfCookie(regA);
+
+    await agentB.post('/api/auth/register').send({
+      name: 'Grace',
+      email: 'grace@example.com',
+      password: 'Password123!',
+    });
+
+    // Reject spoofed PDF (shell script disguised with .pdf MIME)
+    const fakeRes = await agentA
+      .post('/api/documents')
+      .set('X-CSRF-Token', csrfA)
+      .field('type', 'resume')
+      .attach('file', Buffer.from('#!/bin/sh\necho bad\n'), {
+        filename: 'spoof.pdf',
+        contentType: 'application/pdf',
+      });
+    expect(fakeRes.status).toBe(400);
+
+    // Accept valid PDF
+    const validRes = await agentA
+      .post('/api/documents')
+      .set('X-CSRF-Token', csrfA)
+      .field('type', 'resume')
+      .attach('file', Buffer.from('%PDF-1.4\n%ValidResumeContent\n'), {
+        filename: 'resume.pdf',
+        contentType: 'application/pdf',
+      });
+    expect(validRes.status).toBe(201);
+    const doc = validRes.body.document;
+    expect(doc.fileUrl).toMatch(/^\/uploads\/[0-9a-f-]+\.pdf$/i);
+
+    try {
+      // Static /uploads route must NOT be exposed
+      const staticRes = await request(app).get(doc.fileUrl);
+      expect(staticRes.status).toBe(404);
+
+      // Unauthenticated request to download route fails with 401
+      const unauthRes = await request(app).get(`/api/documents/${doc.id}/file`);
+      expect(unauthRes.status).toBe(401);
+
+      // User B cannot download User A's document
+      const bDownload = await agentB.get(`/api/documents/${doc.id}/file`);
+      expect(bDownload.status).toBe(404);
+
+      // User A can download their own document with nosniff header
+      const aDownload = await agentA.get(`/api/documents/${doc.id}/file`);
+      expect(aDownload.status).toBe(200);
+      expect(aDownload.headers['x-content-type-options']).toBe('nosniff');
+    } finally {
+      const localPath = path.resolve(process.cwd(), doc.fileUrl.replace(/^\/+/, ''));
+      if (fs.existsSync(localPath)) {
+        fs.unlinkSync(localPath);
+      }
+    }
   });
 
   it('processes Gmail batch idempotently and auto-updates matched application', async () => {
@@ -333,13 +573,17 @@ describe('API Integration & Authorization Isolation', () => {
       email: 'charlie@example.com',
       password: 'Password123!',
     });
+    const csrf = extractCsrfCookie(reg);
     const userId = reg.body.user.id;
 
-    const appRes = await agent.post('/api/applications').send({
-      company: 'Linear',
-      roleTitle: 'Product Engineer',
-      status: 'APPLIED',
-    });
+    const appRes = await agent
+      .post('/api/applications')
+      .set('X-CSRF-Token', csrf)
+      .send({
+        company: 'Linear',
+        roleTitle: 'Product Engineer',
+        status: 'APPLIED',
+      });
     const appId = appRes.body.application.id;
 
     const messages = [
@@ -367,7 +611,6 @@ describe('API Integration & Authorization Isolation', () => {
     expect(updatedApp?.status).toBe('INTERVIEW');
     expect(store.emailEvents.length).toBe(1);
 
-    // Running again with the same gmailMessageId must not duplicate
     const secondRun = await processIncomingEmailsForUser(userId, messages);
     expect(secondRun.matched).toBe(0);
     expect(secondRun.updated).toBe(0);

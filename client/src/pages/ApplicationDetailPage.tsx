@@ -343,7 +343,7 @@ export function ApplicationDetailPage() {
                           className="flex items-center justify-between text-xs p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50"
                         >
                           <a
-                            href={document.fileUrl}
+                            href={documentsApi.fileUrl(document)}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="text-indigo-600 dark:text-indigo-400 hover:underline truncate"

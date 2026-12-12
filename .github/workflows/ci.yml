@@ -24,7 +24,8 @@ jobs:
       - run: npx prisma generate
       - run: npm run lint
       - run: npm run build
-      - run: npm test
+      - run: npm run test:coverage
+      - run: npm audit --omit=dev
 
   client:
     name: Client Lint, Build & Test
@@ -42,4 +43,56 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      - run: npm run test:coverage
+      - run: npm audit --omit=dev
+
+  integration-postgres:
+    name: Integration Tests (PostgreSQL 16 & Redis 7)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_password
+          POSTGRES_DB: job_tracker
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: server
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres:postgres_password@localhost:5432/job_tracker?schema=public
+      REDIS_URL: redis://localhost:6379
+      JWT_ACCESS_SECRET: ci-access-secret-key-min-32-chars!!
+      JWT_REFRESH_SECRET: ci-refresh-secret-key-min-32-chars!
+      OAUTH_STATE_SECRET: ci-oauth-state-secret-min-32-chars!
+      TOKEN_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      RUN_REAL_DB_TESTS: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx prisma migrate deploy
+      - run: npm run prisma:seed
       - run: npm test

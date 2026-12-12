@@ -3,7 +3,7 @@ import { prisma } from '../config/prisma';
 import { env } from '../config/env';
 import { decryptToken, encryptToken } from '../utils/crypto';
 import { classifyEmailWithFallback } from './classifier.service';
-import { matchEmailToApplication } from './emailMatch.service';
+import { matchEmailWithSignal } from './emailMatch.service';
 import { classificationToStatus, shouldAutoAdvanceStatus } from '../utils/statusMachine';
 import { AppError } from '../middleware/errorHandler';
 import { logger } from '../config/logger';
@@ -126,20 +126,22 @@ export async function processIncomingEmailsForUser(
       continue;
     }
 
-    const matchedApp = matchEmailToApplication(
+    const match = matchEmailWithSignal(
       applications,
       msg.sender,
       msg.subject,
       msg.snippet
     );
 
-    if (!matchedApp) {
+    if (!match) {
       // Privacy rule: discard unrelated emails immediately without storing
       continue;
     }
 
+    const matchedApp = match.application;
     matched++;
     const result = await classifyEmailWithFallback(msg.subject, msg.snippet);
+    const needsReview = result.needsReview || !match.strongSignal;
     const targetStatus = classificationToStatus(result.classification);
     const canAdvance = targetStatus ? shouldAutoAdvanceStatus(matchedApp.status, targetStatus) : false;
 
@@ -153,12 +155,12 @@ export async function processIncomingEmailsForUser(
         classification: result.classification,
         confidence: result.confidence,
         suggestedStatus: canAdvance ? targetStatus : null,
-        isReviewed: !(canAdvance && result.needsReview),
+        isReviewed: !(canAdvance && needsReview),
         receivedAt: msg.receivedAt,
       },
     });
 
-    if (canAdvance && targetStatus && !result.needsReview) {
+    if (canAdvance && targetStatus && !needsReview) {
       await prisma.$transaction([
         prisma.application.update({
           where: { id: matchedApp.id },
@@ -184,7 +186,7 @@ export async function processIncomingEmailsForUser(
       ]);
       matchedApp.status = targetStatus;
       updated++;
-    } else if (canAdvance && targetStatus && result.needsReview) {
+    } else if (canAdvance && targetStatus && needsReview) {
       pendingReview++;
       await prisma.notification.create({
         data: {

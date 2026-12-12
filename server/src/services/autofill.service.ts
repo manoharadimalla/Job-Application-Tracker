@@ -1,5 +1,10 @@
+import dns from 'dns/promises';
+import net from 'net';
 import * as cheerio from 'cheerio';
 import { AppError } from '../middleware/errorHandler';
+
+const MAX_REDIRECT_HOPS = 3;
+const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
 
 export interface AutofillResult {
   company: string;
@@ -8,20 +13,109 @@ export interface AutofillResult {
   source: string;
 }
 
-function isPrivateHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (
-    lower === 'localhost' ||
-    lower === '127.0.0.1' ||
-    lower === '::1' ||
-    lower.endsWith('.local') ||
-    lower.startsWith('10.') ||
-    lower.startsWith('192.168.') ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)
-  ) {
-    return true;
+export function isPrivateIp(ip: string): boolean {
+  const clean = ip.replace(/^\[|\]$/g, '');
+  if (net.isIPv4(clean)) {
+    const [a, b] = clean.split('.').map(Number);
+    return (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
   }
-  return false;
+  const lower = clean.toLowerCase();
+  return (
+    lower === '::1' ||
+    lower === '::' ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('fe80') ||
+    lower.startsWith('::ffff:')
+  );
+}
+
+export async function assertPublicUrl(u: URL): Promise<void> {
+  if (!['http:', 'https:'].includes(u.protocol)) {
+    throw new AppError(400, 'Unsupported URL');
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (!host) {
+    throw new AppError(400, 'Invalid job URL');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) {
+      throw new AppError(400, 'Unsupported or private job URL');
+    }
+    return;
+  }
+  const addrs = await dns.lookup(host, { all: true });
+  if (addrs.length === 0 || addrs.some((a) => isPrivateIp(a.address))) {
+    throw new AppError(400, 'Unsupported or private job URL');
+  }
+}
+
+async function safeFetch(
+  start: URL,
+  signal: AbortSignal
+): Promise<{ response: Response; finalUrl: URL }> {
+  let current = start;
+  for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
+    await assertPublicUrl(current);
+    const res = await fetch(current.toString(), {
+      signal,
+      redirect: 'manual',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (compatible; JobTrackerBot/1.0; +https://github.com/job-tracker)',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+      current = new URL(res.headers.get('location')!, current);
+      continue;
+    }
+    return { response: res, finalUrl: current };
+  }
+  throw new AppError(400, 'Too many redirects');
+}
+
+async function readBodyCapped(response: Response, maxBytes = MAX_BODY_BYTES): Promise<string> {
+  if (!response.body) {
+    const text = await response.text();
+    return text.slice(0, maxBytes);
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining));
+        totalBytes += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks, totalBytes).toString('utf8');
 }
 
 function detectSource(hostname: string): string {
@@ -103,35 +197,29 @@ export async function autofillFromJobUrl(jobUrl: string): Promise<AutofillResult
     throw new AppError(400, 'Invalid job URL');
   }
 
-  if (!['http:', 'https:'].includes(parsed.protocol) || isPrivateHost(parsed.hostname)) {
-    throw new AppError(400, 'Unsupported or private job URL');
-  }
+  await assertPublicUrl(parsed);
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 7000);
 
   try {
-    const response = await fetch(parsed.toString(), {
-      signal: controller.signal,
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (compatible; JobTrackerBot/1.0; +https://github.com/job-tracker)',
-        Accept: 'text/html,application/xhtml+xml',
-      },
-    });
+    const { response, finalUrl } = await safeFetch(parsed, controller.signal);
 
     if (!response.ok) {
       return {
         company: '',
         roleTitle: '',
         location: '',
-        source: detectSource(parsed.hostname),
+        source: detectSource(finalUrl.hostname),
       };
     }
 
-    const html = await response.text();
-    return parseJobHtml(html, parsed.toString());
-  } catch {
+    const html = await readBodyCapped(response, MAX_BODY_BYTES);
+    return parseJobHtml(html, finalUrl.toString());
+  } catch (err) {
+    if (err instanceof AppError) {
+      throw err;
+    }
     return {
       company: '',
       roleTitle: '',

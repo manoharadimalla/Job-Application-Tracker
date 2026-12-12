@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Briefcase } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -10,6 +10,16 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [slowStart, setSlowStart] = useState(false);
+
+  useEffect(() => {
+    if (!submitting) {
+      setSlowStart(false);
+      return;
+    }
+    const timer = setTimeout(() => setSlowStart(true), 2500);
+    return () => clearTimeout(timer);
+  }, [submitting]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,6 +94,12 @@ export function LoginPage() {
           >
             {submitting ? 'Signing in...' : 'Sign in'}
           </button>
+
+          {slowStart && (
+            <p className="text-xs text-center text-slate-500 dark:text-slate-400">
+              Waking up the server — first request on free hosting may take up to 30 seconds.
+            </p>
+          )}
         </form>
 
         <div className="my-5 flex items-center gap-3">
