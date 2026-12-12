@@ -1,0 +1,205 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ApplicationStatus {
+  WISHLIST
+  APPLIED
+  ONLINE_ASSESSMENT
+  INTERVIEW
+  OFFER
+  REJECTED
+}
+
+enum HistorySource {
+  manual
+  email
+}
+
+enum ReminderType {
+  follow_up
+  interview
+  deadline
+}
+
+enum ReminderStatus {
+  pending
+  sent
+  failed
+}
+
+enum DocumentType {
+  resume
+  cover_letter
+}
+
+enum EmailClassification {
+  interview
+  rejection
+  assessment
+  offer
+  application_received
+  other
+}
+
+enum GmailConnectionStatus {
+  active
+  revoked
+}
+
+model User {
+  id                  String   @id @default(cuid())
+  name                String
+  email               String   @unique
+  passwordHash        String?  @map("password_hash")
+  googleId            String?  @unique @map("google_id")
+  avatarUrl           String?  @map("avatar_url")
+  emailNotifications  Boolean  @default(true) @map("email_notifications")
+  weeklySummary       Boolean  @default(true) @map("weekly_summary")
+  createdAt           DateTime @default(now()) @map("created_at")
+
+  applications    Application[]
+  documents       Document[]
+  reminders       Reminder[]
+  notifications   Notification[]
+  gmailConnection GmailConnection?
+
+  @@map("users")
+}
+
+model Application {
+  id              String            @id @default(cuid())
+  userId          String            @map("user_id")
+  company         String
+  roleTitle       String            @map("role_title")
+  jobUrl          String?           @map("job_url")
+  location        String?
+  salaryRange     String?           @map("salary_range")
+  source          String?
+  status          ApplicationStatus @default(WISHLIST)
+  dateApplied     DateTime?         @map("date_applied")
+  notes           String?
+  tags            String[]          @default([])
+  resumeVersionId String?           @map("resume_version_id")
+  createdAt       DateTime          @default(now()) @map("created_at")
+  updatedAt       DateTime          @updatedAt @map("updated_at")
+
+  user          User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resumeVersion Document?             @relation("ResumeApplications", fields: [resumeVersionId], references: [id], onDelete: SetNull)
+  statusHistory StatusHistory[]
+  reminders     Reminder[]
+  emailEvents   EmailEvent[]
+  attachments   ApplicationDocument[]
+
+  @@index([userId, status])
+  @@map("applications")
+}
+
+model StatusHistory {
+  id           String             @id @default(cuid())
+  applicationId String            @map("application_id")
+  fromStatus   ApplicationStatus? @map("from_status")
+  toStatus     ApplicationStatus  @map("to_status")
+  changedAt    DateTime           @default(now()) @map("changed_at")
+  source       HistorySource      @default(manual)
+  emailEventId String?            @map("email_event_id")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  emailEvent  EmailEvent? @relation(fields: [emailEventId], references: [id], onDelete: SetNull)
+
+  @@map("status_history")
+}
+
+model Reminder {
+  id            String         @id @default(cuid())
+  applicationId String         @map("application_id")
+  userId        String         @map("user_id")
+  type          ReminderType
+  remindAt      DateTime       @map("remind_at")
+  message       String
+  status        ReminderStatus @default(pending)
+  createdAt     DateTime       @default(now()) @map("created_at")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, remindAt])
+  @@map("reminders")
+}
+
+model Document {
+  id           String       @id @default(cuid())
+  userId       String       @map("user_id")
+  name         String
+  type         DocumentType
+  fileUrl      String       @map("file_url")
+  versionLabel String?      @map("version_label")
+  createdAt    DateTime     @default(now()) @map("created_at")
+
+  user               User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resumeApplications Application[]         @relation("ResumeApplications")
+  attachments        ApplicationDocument[]
+
+  @@map("documents")
+}
+
+model ApplicationDocument {
+  applicationId String @map("application_id")
+  documentId    String @map("document_id")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  document    Document    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@id([applicationId, documentId])
+  @@map("application_documents")
+}
+
+model EmailEvent {
+  id              String              @id @default(cuid())
+  applicationId   String              @map("application_id")
+  gmailMessageId  String              @unique @map("gmail_message_id")
+  sender          String
+  subject         String
+  snippet         String
+  classification  EmailClassification
+  confidence      Float
+  suggestedStatus ApplicationStatus?  @map("suggested_status")
+  isReviewed      Boolean             @default(true) @map("is_reviewed")
+  receivedAt      DateTime            @map("received_at")
+
+  application   Application     @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  statusHistory StatusHistory[]
+
+  @@map("email_events")
+}
+
+model GmailConnection {
+  id                    String                @id @default(cuid())
+  userId                String                @unique @map("user_id")
+  encryptedRefreshToken String                @map("encrypted_refresh_token")
+  lastSyncedAt          DateTime?             @map("last_synced_at")
+  status                GmailConnectionStatus @default(active)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("gmail_connections")
+}
+
+model Notification {
+  id            String   @id @default(cuid())
+  userId        String   @map("user_id")
+  applicationId String?  @map("application_id")
+  message       String
+  type          String
+  isRead        Boolean  @default(false) @map("is_read")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notifications")
+}
